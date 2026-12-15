@@ -6,20 +6,20 @@ quotes.get_by_universes 作为补充来源。日K统一走 klines.batch。
 """
 from __future__ import annotations
 
-import logging
 import gc
+import logging
 from collections.abc import Callable
 from datetime import datetime, timedelta
 
 import polars as pl
 
+from app.data_providers.capability_set import Cap, CapabilitySet
+from app.data_providers.rate_limits import chunked, min_batch, resolve_limit, sleep_between_batches
 from app.indicators.pipeline import compute_enriched
 from app.parquet import parquet_glob, scan_daily_parquet
+from app.repository import KlineRepository
 from app.services import kline_sync, preferences
-from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.client import get_client
-from app.tickflow.rate_limits import chunked, min_batch, resolve_limit, sleep_between_batches
-from app.tickflow.repository import KlineRepository
 
 logger = logging.getLogger(__name__)
 
@@ -193,7 +193,7 @@ def sync_etf_instruments(repo: KlineRepository) -> int:
 def _iter_custom_daily_frames(provider, symbols, asset_type, start_time, end_time, on_chunk_done):
     """自定义源日K帧迭代器: iter_daily 流式优先, 仅实现 get_daily 的源包装为单帧。
 
-    asset_type 按内部契约传 "index"/"etf"; 只服务股票的源 (fuyao/tdxquant/amber
+    asset_type 按内部契约传 "index"/"etf"; 只服务股票的源 (fuyao/amber
     对 asset_type≠stock 一律空手而归) 由此自然表达「不支持」, 由调用方回退。"""
     yield from kline_sync.iter_custom_daily_frames(
         provider, symbols, asset_type=asset_type, start_time=start_time,
@@ -219,9 +219,7 @@ def _sync_custom_daily(
 
     返回 -1 表示「本次不由自定义源接管」, 调用方继续 TickFlow 原路径:
     - 日K源是 tickflow, 或该源未声明 daily 数据集;
-    - 声明了但对该资产类型空手而归 —— 插件契约本就如此 (tdxquant 注释:
-      "asset_type 仅接受 stock, 其余空手而归(上层回退)"), 告警后回退,
-      与修复前行为一致, 不静默吞掉。
+    - 声明了 daily 但该资产类型没有返回数据时，告警后回退。
 
     persist_frame 接收一帧原始日K并完成 append_*_daily + enriched 落盘,
     返回行数 —— 指数/ETF 各自复用与 TickFlow 路径相同的落盘逻辑, 不另起一套。

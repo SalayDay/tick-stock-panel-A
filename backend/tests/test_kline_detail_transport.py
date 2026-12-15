@@ -84,7 +84,7 @@ class _DetailRepo:
                 "ma20": [10.0] * 30,
             }
         )
-        return frame.select(columns) if columns else frame
+        return frame.select([c for c in columns if c in frame.columns]) if columns else frame
 
     def get_minute(self, symbol, trade_date, asset_type="stock") -> pl.DataFrame:
         return self.minute
@@ -106,6 +106,43 @@ def _client(repo, capset: CapabilitySet | None = None) -> TestClient:
     app.state.capabilities = capset or CapabilitySet()
     app.state.quote_service = None
     return TestClient(app)
+
+
+def test_historical_vwap_uses_same_basis_in_replay_range_and_list(tmp_path, monkeypatch):
+    day = _TRADE_DATE
+    monkeypatch.setattr(kline, "cn_today", lambda: day + timedelta(days=1))
+    raw_close, chart_close = 8.94, 8.722487333367807
+    times = [datetime.combine(day, datetime.min.time()) + timedelta(
+        minutes=9 * 60 + 31 + i + (90 if i >= 120 else 0)
+    ) for i in range(240)]
+    bars = _minute_rows().with_columns(
+        pl.Series("datetime", times),
+        *(pl.lit(chart_close).alias(col) for col in ("open", "high", "low", "close")),
+        pl.lit(raw_close * 100_000).alias("amount"),
+    )
+    part = tmp_path / "kline_daily" / f"date={day}"
+    part.mkdir(parents=True)
+    pl.DataFrame({"symbol": [_SYMBOL], "close": [raw_close]}).write_parquet(part / "part.parquet")
+    repo = _DetailRepo(bars)
+    repo.store.data_dir = tmp_path
+    repo.get_etf_symbol_set = set
+    repo.get_minute_batch = MagicMock(return_value=bars)
+    caps = CapabilitySet()
+    caps.grant(Cap.INTRADAY_UNIVERSE)
+    client = _client(repo, caps)
+    detail = client.get(f"/api/kline/minute?symbol={_SYMBOL}&date={day}").json()["rows"]
+    history = client.get(f"/api/kline/minute-range?symbol={_SYMBOL}&as_of={day}&days=5").json()
+    batch = client.post("/api/kline/minute-batch", json={"symbols": [_SYMBOL], "date": str(day)}).json()
+    for rows in (detail, history["sessions"][0]["rows"], batch["data"][_SYMBOL]):
+        assert len(rows) == 240
+        for r in (rows[0], rows[-1]):
+            assert r["close"] == chart_close
+            assert r["amount"] == raw_close * 100_000
+            assert r["vwap_factor"] == pytest.approx(chart_close / raw_close)
+
+    monkeypatch.setattr(kline, "cn_today", lambda: day)
+    today = client.get(f"/api/kline/minute?symbol={_SYMBOL}&date={day}").json()["rows"]
+    assert "vwap_factor" not in today[0]
 
 
 @pytest.mark.parametrize(
@@ -357,3 +394,22 @@ def test_gzip_payload_tiny_nonfinite_returns_sanitized_dict() -> None:
     assert isinstance(result, dict)
     json.dumps(result, allow_nan=False)
     assert result["rows"][0]["close"] is None
+
+
+def test_daily_compact_omits_precomputed_indicators(monkeypatch):
+    monkeypatch.setattr("app.services.preferences.get_daily_batch_compress", lambda: False)
+    client = _client(_DetailRepo())
+
+    full = client.get(f"/api/kline/daily?symbol={_SYMBOL}&days=30")
+    assert full.status_code == 200
+    full_row = full.json()["rows"][0]
+    assert "ma5" in full_row
+    assert "ma20" in full_row
+
+    compact = client.get(f"/api/kline/daily?symbol={_SYMBOL}&days=30&compact=true")
+    assert compact.status_code == 200
+    compact_row = compact.json()["rows"][0]
+    assert compact_row["close"] == full_row["close"]
+    assert compact_row["volume"] == full_row["volume"]
+    assert "ma5" not in compact_row
+    assert "ma20" not in compact_row
