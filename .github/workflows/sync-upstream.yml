@@ -1,0 +1,51 @@
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Merge upstream main
+        shell: bash
+        run: |
+          git remote add upstream https://github.com/shy3130/tick-stock-panel.git
+          git fetch upstream main
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          merge_status=0
+          git merge --no-commit --no-ff upstream/main || merge_status=$?
+          conflicts=$(git diff --name-only --diff-filter=U)
+          if [ "$merge_status" -ne 0 ] && [ -z "$conflicts" ]; then
+            exit "$merge_status"
+          fi
+
+          non_workflow_conflicts=$(printf '%s\n' "$conflicts" | grep -v '^\.github/workflows/' || true)
+          if [ -n "$non_workflow_conflicts" ]; then
+            printf 'Unresolved conflicts outside .github/workflows/:\n%s\n' "$non_workflow_conflicts"
+            exit 1
+          fi
+
+          git restore --source=HEAD --staged --worktree -- .github/workflows/
+          git add -A
+          if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+            git commit --no-edit
+          fi
+          git push origin HEAD:main
